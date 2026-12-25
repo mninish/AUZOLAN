@@ -197,6 +197,8 @@ class WorkerInfo(BaseModel):
     model_message: str = "Waiting for cluster model"
     active_chunk_id: str | None = None
     active_attempt_id: str | None = None
+    active_chunk_completed: int = 0
+    active_chunk_total: int = 0
     items_completed: int = 0
     chunks_completed: int = 0
     chunks_failed: int = 0

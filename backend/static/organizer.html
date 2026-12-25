@@ -183,6 +183,7 @@
                 <option value="">-- Pick a local LAN model or enter HF ID below --</option>
               </select>
               <button id="refresh-models-btn" type="button">Refresh</button>
+              <button id="delete-model-btn" type="button">Delete</button>
             </div>
           </div>
           <div class="grid-2">
@@ -464,6 +465,22 @@
 
       document.getElementById('refresh-models-btn').addEventListener('click', refreshLocalModels);
 
+      document.getElementById('delete-model-btn').addEventListener('click', async () => {
+        const slug = localModelSelect.value;
+        if (!slug) return;
+        const res = await fetch(`/api/models/${encodeURIComponent(slug)}`, {
+          method: 'DELETE',
+          headers: authHeaders(),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          modelFeedback.textContent = `Delete failed: ${data.detail}`;
+          return;
+        }
+        modelFeedback.textContent = `Deleted local model '${data.deleted}'.`;
+        await refreshLocalModels();
+      });
+
       document.getElementById('load-dataset-btn').addEventListener('click', async () => {
         const id = datasetSelect.value;
         if (!id) return;
@@ -478,6 +495,19 @@
         }
         jobFeedback.textContent = `Loaded dataset '${id}' (${data.items.length} items).`;
       });
+
+      window.cancelJob = async (jobId) => {
+        const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+          method: 'POST',
+          headers: authHeaders(),
+        });
+        if (!res.ok) {
+          const err = await res.json();
+          jobFeedback.textContent = `Cancel error: ${err.detail}`;
+          return;
+        }
+        jobFeedback.textContent = `Cancelled job ${jobId}.`;
+      };
 
       window.inspectJob = async (jobId) => {
         const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/results`);
@@ -536,6 +566,7 @@
             <td class="row">
               <button type="button" class="sm" onclick="inspectJob('${escapeHtml(j.job_id)}')">Inspect</button>
               <a href="/api/jobs/${encodeURIComponent(j.job_id)}/export?format=csv" download><button type="button" class="sm">CSV</button></a>
+              ${['pending','running','streaming'].includes(j.status) ? `<button type="button" class="sm" onclick="cancelJob('${escapeHtml(j.job_id)}')">Cancel</button>` : ''}
             </td>
           </tr>
         `).join('') || '<tr><td colspan="7" class="muted">No jobs yet.</td></tr>';

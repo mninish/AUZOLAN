@@ -4,6 +4,8 @@ let activePipeline = null;
 let activeModelKey = null;
 let activeSpec = null;
 let activeBackend = 'wasm';
+let loadingModelKey = null;
+let loadingPromise = null;
 
 async function detectBackend() {
   if (typeof navigator !== 'undefined' && navigator.gpu) {
@@ -66,6 +68,21 @@ async function loadModel(spec, origin) {
     return;
   }
 
+  if (loadingPromise && loadingModelKey === modelKey) {
+    return loadingPromise;
+  }
+  loadingModelKey = modelKey;
+  loadingPromise = _loadModelImpl(spec, origin, modelKey, preferredBackend).finally(() => {
+    if (loadingModelKey === modelKey) {
+      loadingModelKey = null;
+      loadingPromise = null;
+    }
+  });
+  return loadingPromise;
+}
+
+async function _loadModelImpl(spec, origin, modelKey, preferredBackend) {
+
   // Configure Transformers.js v3 local LAN hosting vs Hugging Face Hub
   if (spec.source === 'lan') {
     env.allowLocalModels = true;
@@ -100,7 +117,7 @@ async function loadModel(spec, origin) {
 
       const progressCallback = (info) => {
         let pct = 10;
-        if (typeof info?.progress === 'number') {
+        if (typeof info?.progress === 'number' && Number.isFinite(info.progress)) {
           pct = Math.max(5, Math.min(99, info.progress));
         } else if (info?.status === 'done' || info?.status === 'ready') {
           pct = 99;

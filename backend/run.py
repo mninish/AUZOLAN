@@ -80,6 +80,16 @@ def main() -> None:
         help="Generate a self-signed LAN TLS cert (with SAN for local IP) so mobile browsers expose WebGPU",
     )
     parser.add_argument("--pin", default=None, help="Organizer PIN (use 'none' to disable auth)")
+    parser.add_argument(
+        "--protect-reads",
+        action="store_true",
+        help="Require Organizer PIN on read endpoints (/api/cluster, /api/jobs*, /ws/dashboard) as well as mutations",
+    )
+    parser.add_argument(
+        "--worker-token",
+        default=None,
+        help="Require a worker join token on /ws/worker (pass 'auto' to generate a random token)",
+    )
     args = parser.parse_args()
 
     lan_ip = detect_lan_ip()
@@ -93,18 +103,27 @@ def main() -> None:
         os.environ["AUZOLAN_PIN"] = "" if args.pin.lower() == "none" else args.pin
     elif "AUZOLAN_PIN" not in os.environ:
         os.environ["AUZOLAN_PIN"] = f"{secrets.randbelow(900000) + 100000}"
+    if args.protect_reads:
+        os.environ["AUZOLAN_PROTECT_READS"] = "1"
+    if args.worker_token is not None:
+        os.environ["AUZOLAN_WORKER_TOKEN"] = (
+            secrets.token_urlsafe(8) if args.worker_token.lower() == "auto" else args.worker_token
+        )
 
     scheme = "https" if certfile else "http"
     os.environ["AUZOLAN_PORT"] = str(args.port)
     os.environ["AUZOLAN_SCHEME"] = scheme
 
     pin = os.environ["AUZOLAN_PIN"]
+    worker_token = os.environ.get("AUZOLAN_WORKER_TOKEN", "")
     print("\n=== Auzolan Coordinator ===")
     if not WORKER_DIST.exists():
         print("[WARN] worker/dist/ not found. Run `npm run build` in worker/ first.")
     print(f"Organizer URL : {scheme}://localhost:{args.port}/{f'?pin={pin}' if pin else ''}")
-    print(f"LAN Join URL  : {scheme}://{lan_ip}:{args.port}/worker")
+    print(f"LAN Join URL  : {scheme}://{lan_ip}:{args.port}/worker{f'?token={worker_token}' if worker_token else ''}")
     print(f"Organizer PIN : {pin or '(disabled)'}")
+    if worker_token:
+        print(f"Worker Token  : {worker_token}")
     if args.auto_https:
         print("HTTPS Mode    : self-signed LAN cert (accept browser cert prompt once on phones to unlock WebGPU)")
     print("===========================\n")

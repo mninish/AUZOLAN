@@ -551,3 +551,245 @@ def test_ws_ingest_and_benchmark_1_vs_n() -> None:
         assert bmk["multi"]["workers_used"] >= 1
         assert bmk["single"]["items_completed"] == 8
         assert bmk["multi"]["items_completed"] == 8
+
+
+def test_job_cancel_chunks_telemetry_and_in_chunk_progress() -> None:
+    with TestClient(app) as client:
+        _reset_cluster_sync(client)
+        client.post(
+            "/api/cluster/model",
+            headers=AUTH_HEADERS,
+            json={"model_id": "test-model", "source": "hf", "task": "text-classification"},
+        )
+
+        with client.websocket_connect("/ws/worker") as ws:
+            ws.send_json({"type": "register", "workerId": "wrk_cancel", "capabilities": {"backend": "wasm"}})
+            ws.receive_json()
+            ws.receive_json()
+            ws.send_json({"type": "model_progress", "modelId": "test-model", "status": "ready", "pct": 100})
+            ws.receive_json()
+
+            job = client.post(
+                "/api/jobs",
+                headers=AUTH_HEADERS,
+                json={
+                    "name": "Cancellable Job",
+                    "mode": "stream",
+                    "items": [
+                        {"id": "c1", "text": "one"},
+                        {"id": "c2", "text": "two"},
+                    ],
+                },
+            ).json()
+            job_id = job["job_id"]
+
+            assign = ws.receive_json()
+            assert assign["type"] == "assign_chunk"
+
+            # Send heartbeat with in-chunk progress
+            ws.send_json({"type": "heartbeat", "attemptId": assign["attemptId"], "completedInChunk": 1})
+            time.sleep(0.05)
+
+            snap = client.get("/api/cluster").json()
+            worker = next(w for w in snap["workers"] if w["worker_id"] == "wrk_cancel")
+            assert worker["active_chunk_completed"] == 1
+            assert worker["active_chunk_total"] == 2
+
+            chunks_res = client.get(f"/api/jobs/{job_id}/chunks")
+            assert chunks_res.status_code == 200
+            chunks = chunks_res.json()["chunks"]
+            assert len(chunks) == 1
+            assert chunks[0]["status"] == "in_flight"
+            assert chunks[0]["attempts"][0]["completed_in_chunk"] == 1
+
+            # Cancel requires PIN if auth enabled
+            if coordinator.organizer_pin:
+                assert client.post(f"/api/jobs/{job_id}/cancel").status_code == 401
+
+            cancel_res = client.post(f"/api/jobs/{job_id}/cancel", headers=AUTH_HEADERS)
+            assert cancel_res.status_code == 200
+            assert cancel_res.json()["status"] == "cancelled"
+
+            cancel_msg = ws.receive_json()
+            assert cancel_msg["type"] == "cancel_attempt"
+            assert cancel_msg["reason"] == "job_cancelled"
+
+            # Appending after cancel returns 400
+            assert client.post(
+                f"/api/jobs/{job_id}/items",
+                headers=AUTH_HEADERS,
+                json={"items": [{"text": "late"}]},
+            ).status_code == 400
+
+            # Late result after cancel is rejected cleanly
+            ws.send_json({
+                "type": "chunk_result",
+                "jobId": job_id,
+                "chunkId": assign["chunkId"],
+                "attemptId": assign["attemptId"],
+                "predictions": [{"itemId": "c1", "label": "X"}],
+                "durationMs": 5.0,
+            })
+            ack = ws.receive_json()
+            assert ack["accepted"] is False
+            assert ack["reason"] == "job_cancelled"
+
+
+def test_results_pagination_model_persistence_and_health_version(tmp_path: Path) -> None:
+    import asyncio
+    from app.models import ModelSpec, ModelTask
+
+    db_file = tmp_path / "model_persist.db"
+    c1 = Coordinator(db_path=db_file, organizer_pin="654321")
+    asyncio.run(c1.set_model(ModelSpec(model_id="Xenova/sst2", source="hf", task=ModelTask.TEXT_CLASSIFICATION)))
+    c1.store.close()
+
+    c2 = Coordinator(db_path=db_file, organizer_pin="654321")
+    assert c2.cluster.model is not None
+    assert c2.cluster.model.model_id == "Xenova/sst2"
+    c2.store.close()
+
+    with TestClient(app) as client:
+        health = client.get("/api/health").json()
+        assert health["version"] == "0.2.0"
+        assert "protect_reads" in health
+
+        _reset_cluster_sync(client)
+        client.post(
+            "/api/cluster/model",
+            headers=AUTH_HEADERS,
+            json={"model_id": "test-model", "source": "hf", "task": "text-classification"},
+        )
+        with client.websocket_connect("/ws/worker") as ws:
+            ws.send_json({"type": "register", "workerId": "wrk_page", "capabilities": {"backend": "wasm"}})
+            ws.receive_json()
+            ws.receive_json()
+            ws.send_json({"type": "model_progress", "modelId": "test-model", "status": "ready", "pct": 100})
+            ws.receive_json()
+
+            job = client.post(
+                "/api/jobs",
+                headers=AUTH_HEADERS,
+                json={"name": "Paginate", "mode": "batch", "items": [{"id": "a1", "text": "one"}, {"id": "a2", "text": "two"}]},
+            ).json()
+            assign = ws.receive_json()
+            ws.send_json({
+                "type": "chunk_result",
+                "jobId": job["job_id"],
+                "chunkId": assign["chunkId"],
+                "attemptId": assign["attemptId"],
+                "predictions": [{"itemId": "a1", "label": "A"}, {"itemId": "a2", "label": "B"}],
+                "durationMs": 10.0,
+            })
+            ws.receive_json()
+
+            paged = client.get(f"/api/jobs/{job['job_id']}/results?offset=1&limit=1").json()
+            assert paged["total_results"] == 2
+            assert len(paged["results"]) == 1
+            assert paged["results"][0]["item_id"] == "a2"
+
+
+def test_pin_rate_limit_and_ingest_ws_error_frame() -> None:
+    from app.main import _pin_failures
+
+    _pin_failures.clear()
+    try:
+        with TestClient(app) as client:
+            if coordinator.organizer_pin:
+                for _ in range(10):
+                    assert client.post("/api/cluster", headers={"X-Auzolan-Pin": "wrong"}, json={"name": "X"}).status_code == 401
+                assert client.post("/api/cluster", headers={"X-Auzolan-Pin": "wrong"}, json={"name": "X"}).status_code == 429
+                _pin_failures.clear()
+
+            _reset_cluster_sync(client)
+            stream_job = client.post(
+                "/api/jobs",
+                headers=AUTH_HEADERS,
+                json={"name": "Err Frame Stream", "mode": "stream", "items": []},
+            ).json()
+            sjid = stream_job["job_id"]
+            pin_qs = f"?pin={coordinator.organizer_pin}" if coordinator.organizer_pin else ""
+            with client.websocket_connect(f"/ws/ingest/{sjid}{pin_qs}") as ingest_ws:
+                ingest_ws.send_json({"text": ""})
+                err_frame = ingest_ws.receive_json()
+                assert err_frame["type"] == "error"
+
+                ingest_ws.send_json({"text": "valid item after error"})
+                ack = ingest_ws.receive_json()
+                assert ack["type"] == "ack"
+                assert ack["added"] == 1
+    finally:
+        _pin_failures.clear()
+
+
+def test_worker_join_token_and_metrics_history() -> None:
+    import pytest
+    from starlette.websockets import WebSocketDisconnect
+
+    prev_token = coordinator.worker_token
+    coordinator.worker_token = "tok_secret_99"
+    try:
+        with TestClient(app) as client:
+            _reset_cluster_sync(client)
+            health = client.get("/api/health").json()
+            assert health["worker_auth_required"] is True
+
+            snap = client.get("/api/cluster").json()
+            assert "token=tok_secret_99" in snap["cluster"]["join_url"]
+
+            # Bad query token rejected before accept
+            with pytest.raises(WebSocketDisconnect):
+                with client.websocket_connect("/ws/worker?token=wrong") as bad_ws:
+                    bad_ws.receive_json()
+
+            # Missing token rejected on register
+            with pytest.raises(WebSocketDisconnect):
+                with client.websocket_connect("/ws/worker") as no_tok_ws:
+                    no_tok_ws.send_json({"type": "register", "workerId": "wrk_nope", "capabilities": {"backend": "wasm"}})
+                    no_tok_ws.receive_json()
+
+            # Valid token accepted
+            with client.websocket_connect("/ws/worker?token=tok_secret_99") as ok_ws:
+                ok_ws.send_json({"type": "register", "workerId": "wrk_ok", "capabilities": {"backend": "wasm"}})
+                assert ok_ws.receive_json()["type"] == "registered"
+
+            hist = client.get("/api/metrics/history?limit=10").json()
+            assert len(hist["samples"]) >= 1
+            assert "throughput_items_per_sec" in hist["samples"][-1]
+    finally:
+        coordinator.worker_token = prev_token
+
+
+def test_delete_local_model_and_upload_custom_cost() -> None:
+    try:
+        with TestClient(app) as client:
+            _reset_cluster_sync(client)
+            client.post(
+                "/api/models/upload",
+                headers=AUTH_HEADERS,
+                data={"slug": "deletable-model"},
+                files=[("files", ("config.json", b'{"model_type":"bert"}', "application/json"))],
+            )
+            client.post(
+                "/api/cluster/model",
+                headers=AUTH_HEADERS,
+                json={"model_id": "deletable-model", "source": "lan", "task": "text-classification"},
+            )
+
+            # Active model blocked without force=true
+            assert client.delete("/api/models/deletable-model", headers=AUTH_HEADERS).status_code == 409
+            del_ok = client.delete("/api/models/deletable-model?force=true", headers=AUTH_HEADERS)
+            assert del_ok.status_code == 200
+            assert del_ok.json()["deleted"] == "deletable-model"
+
+            # Upload job with custom cloud_cost_per_1k_items_usd
+            up_job = client.post(
+                "/api/jobs/upload",
+                headers=AUTH_HEADERS,
+                data={"name": "CSV Cost", "mode": "batch", "cloud_cost_per_1k_items_usd": "1.5"},
+                files={"file": ("batch.csv", b"text,label\nhello world,POSITIVE\n", "text/csv")},
+            )
+            assert up_job.status_code == 200
+            assert up_job.json()["cost_assumptions"]["cloud_cost_per_1k_items_usd"] == 1.5
+    finally:
+        shutil.rmtree(MODELS_DIR / "deletable-model", ignore_errors=True)

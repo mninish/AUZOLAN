@@ -47,7 +47,10 @@ const inferenceWorker = new Worker(new URL('./inference.worker.js', import.meta.
   type: 'module',
 });
 
+const workerToken = new URLSearchParams(location.search).get('token') || '';
+
 let ws = null;
+let hasProbed = false;
 let detectedBackend = 'unknown';
 let modelLoadedId = null;
 let heartbeatIntervalMs = 2500;
@@ -113,6 +116,7 @@ inferenceWorker.onmessage = (event) => {
   const msg = event.data;
 
   if (msg.type === 'probed') {
+    hasProbed = true;
     detectedBackend = msg.backend;
     backendLabelEl.textContent = `Backend: ${detectedBackend.toUpperCase()}`;
     workerMetaEl.textContent = `${workerId} · ${getDeviceLabel()} · ${detectedBackend.toUpperCase()}`;
@@ -194,16 +198,27 @@ function connectWebSocket() {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
-  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
-    ws.close();
+  if (ws) {
+    const prev = ws;
+    ws = null;
+    prev.onopen = null;
+    prev.onmessage = null;
+    prev.onclose = null;
+    prev.onerror = null;
+    if (prev.readyState === WebSocket.OPEN || prev.readyState === WebSocket.CONNECTING) {
+      prev.close();
+    }
   }
 
   const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const wsUrl = `${wsProto}//${location.host}/ws/worker`;
+  const qs = workerToken ? `?token=${encodeURIComponent(workerToken)}` : '';
+  const wsUrl = `${wsProto}//${location.host}/ws/worker${qs}`;
   wsStateEl.textContent = 'WS: connecting';
-  ws = new WebSocket(wsUrl);
+  const socket = new WebSocket(wsUrl);
+  ws = socket;
 
-  ws.onopen = () => {
+  socket.onopen = () => {
+    if (socket !== ws) return;
     reconnectDelayMs = 1000;
     wsStateEl.textContent = 'WS: connected';
     appendLog(`Connected to coordinator (${wsUrl})`);
@@ -211,6 +226,7 @@ function connectWebSocket() {
       type: 'register',
       workerId,
       sessionId,
+      token: workerToken || undefined,
       modelLoadedId,
       activeAttemptId: activeAttempt?.attemptId || null,
       visibility: document.visibilityState || 'visible',
@@ -223,7 +239,8 @@ function connectWebSocket() {
     });
   };
 
-  ws.onmessage = (event) => {
+  socket.onmessage = (event) => {
+    if (socket !== ws) return;
     const msg = JSON.parse(event.data);
 
     if (msg.type === 'registered') {
@@ -312,7 +329,8 @@ function connectWebSocket() {
     }
   };
 
-  ws.onclose = () => {
+  socket.onclose = () => {
+    if (socket !== ws) return;
     wsStateEl.textContent = 'WS: closed';
     stopHeartbeat();
     setBadge('Reconnecting', 'loading');
@@ -321,7 +339,8 @@ function connectWebSocket() {
     reconnectDelayMs = Math.min(5000, reconnectDelayMs * 1.5);
   };
 
-  ws.onerror = () => {
+  socket.onerror = () => {
+    if (socket !== ws) return;
     wsStateEl.textContent = 'WS: error';
   };
 }
@@ -374,6 +393,7 @@ reconnectBtn.addEventListener('click', () => {
 });
 
 function handleReturnToForeground() {
+  if (!hasProbed) return;
   if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
     reconnectDelayMs = 1000;
     appendLog('Tab active — reconnecting immediately');

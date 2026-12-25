@@ -7,6 +7,8 @@ import json
 import mimetypes
 import os
 import secrets
+import time
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -19,10 +21,18 @@ from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, 
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
+from pydantic import ValidationError
 
 from .coordinator import Coordinator
 from .datasets import get_dataset_items, list_datasets
-from .lan_models import list_local_models, mirror_hf_model, resolve_model_dir, sanitize_slug, save_uploaded_model_file
+from .lan_models import (
+    delete_local_model,
+    list_local_models,
+    mirror_hf_model,
+    resolve_model_dir,
+    sanitize_slug,
+    save_uploaded_model_file,
+)
 from .models import (
     AppendItemsRequest,
     BenchmarkRunRequest,
@@ -37,6 +47,7 @@ from .models import (
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
 WORKER_DIST_DIR = BASE_DIR.parent / "worker" / "dist"
+FRONTEND_DIST_DIR = BASE_DIR.parent / "frontend" / "dist"
 
 
 def _create_coordinator() -> Coordinator:
@@ -47,17 +58,49 @@ def _create_coordinator() -> Coordinator:
 
 coordinator = _create_coordinator()
 
+_PIN_WINDOW_S = 60.0
+_PIN_MAX_FAILURES = 10
+_pin_failures: dict[str, deque[float]] = defaultdict(deque)
 
-def require_organizer_pin(
-    x_auzolan_pin: str | None = Header(default=None),
-    pin: str | None = Query(default=None),
-) -> None:
+
+def _protect_reads_enabled() -> bool:
+    return os.environ.get("AUZOLAN_PROTECT_READS", "").lower() in ("1", "true", "yes")
+
+
+def _check_pin_or_raise(supplied: str, client_host: str) -> None:
     expected = coordinator.organizer_pin
     if not expected:
         return
-    supplied = x_auzolan_pin or pin or ""
+    now = time.monotonic()
+    bucket = _pin_failures[client_host]
+    while bucket and (now - bucket[0]) > _PIN_WINDOW_S:
+        bucket.popleft()
+    if len(bucket) >= _PIN_MAX_FAILURES:
+        raise HTTPException(status_code=429, detail="Too many failed PIN attempts; wait 60s")
     if not secrets.compare_digest(supplied, expected):
+        bucket.append(now)
         raise HTTPException(status_code=401, detail="Invalid or missing organizer PIN")
+    bucket.clear()
+
+
+def require_organizer_pin(
+    request: Request,
+    x_auzolan_pin: str | None = Header(default=None),
+    pin: str | None = Query(default=None),
+) -> None:
+    client_host = request.client.host if request.client else "unknown"
+    _check_pin_or_raise(x_auzolan_pin or pin or "", client_host)
+
+
+def require_read_pin_if_enabled(
+    request: Request,
+    x_auzolan_pin: str | None = Header(default=None),
+    pin: str | None = Query(default=None),
+) -> None:
+    if not _protect_reads_enabled():
+        return
+    client_host = request.client.host if request.client else "unknown"
+    _check_pin_or_raise(x_auzolan_pin or pin or "", client_host)
 
 
 @asynccontextmanager
@@ -94,9 +137,12 @@ def _sync_origin(request: Request) -> None:
 async def health() -> dict[str, Any]:
     return {
         "ok": True,
+        "version": app.version,
         "cluster_id": coordinator.cluster.cluster_id,
         "lan_ip": coordinator.lan_ip,
         "auth_required": bool(coordinator.organizer_pin),
+        "protect_reads": _protect_reads_enabled(),
+        "worker_auth_required": bool(coordinator.worker_token),
     }
 
 
@@ -108,7 +154,7 @@ async def verify_auth() -> dict[str, Any]:
 # --- Cluster & QR ---
 
 
-@app.get("/api/cluster")
+@app.get("/api/cluster", dependencies=[Depends(require_read_pin_if_enabled)])
 async def get_cluster(request: Request) -> dict[str, Any]:
     _sync_origin(request)
     return coordinator.get_snapshot()
@@ -198,6 +244,24 @@ async def upload_model_files(
     return {"ok": True, "slug": sanitize_slug(slug), "lan_path": f"/models/{sanitize_slug(slug)}/", "files": saved}
 
 
+@app.delete("/api/models/{slug}", dependencies=[Depends(require_organizer_pin)])
+async def delete_model(slug: str, force: bool = Query(default=False)) -> dict[str, Any]:
+    clean_slug = sanitize_slug(slug)
+    active = coordinator.cluster.model
+    if not force and active and active.source == "lan" and sanitize_slug(active.model_id) == clean_slug:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Model '{clean_slug}' is currently active on the cluster; pass ?force=true to delete anyway",
+        )
+    try:
+        deleted = delete_local_model(clean_slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"ok": True, "deleted": deleted}
+
+
 @app.get("/models/{slug}/{file_path:path}")
 async def serve_lan_model_file(slug: str, file_path: str) -> FileResponse:
     try:
@@ -205,7 +269,7 @@ async def serve_lan_model_file(slug: str, file_path: str) -> FileResponse:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     target = (model_dir / file_path).resolve()
-    if not str(target).startswith(str(model_dir.resolve())) or not target.is_file():
+    if not target.is_relative_to(model_dir.resolve()) or not target.is_file():
         raise HTTPException(status_code=404, detail="Model file not found")
     return FileResponse(
         path=target,
@@ -291,6 +355,7 @@ async def create_job_from_upload(
     mode: JobMode = Form(JobMode.BATCH),
     min_chunk_size: int = Form(2),
     max_chunk_size: int = Form(32),
+    cloud_cost_per_1k_items_usd: float = Form(0.25, ge=0.0),
 ) -> dict[str, Any]:
     raw = await file.read()
     try:
@@ -304,6 +369,7 @@ async def create_job_from_upload(
             items=items,
             min_chunk_size=min_chunk_size,
             max_chunk_size=max_chunk_size,
+            cloud_cost_per_1k_items_usd=cloud_cost_per_1k_items_usd,
         )
     )
 
@@ -324,14 +390,24 @@ async def close_job_stream(job_id: str) -> dict[str, Any]:
         return await coordinator.close_job_stream(job_id)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.get("/api/jobs")
+@app.post("/api/jobs/{job_id}/cancel", dependencies=[Depends(require_organizer_pin)])
+async def cancel_job(job_id: str) -> dict[str, Any]:
+    try:
+        return await coordinator.cancel_job(job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/jobs", dependencies=[Depends(require_read_pin_if_enabled)])
 async def list_jobs() -> dict[str, Any]:
     return {"jobs": coordinator.get_snapshot()["jobs"]}
 
 
-@app.get("/api/jobs/{job_id}")
+@app.get("/api/jobs/{job_id}", dependencies=[Depends(require_read_pin_if_enabled)])
 async def get_job(job_id: str) -> dict[str, Any]:
     job = coordinator.jobs.get(job_id)
     if not job:
@@ -339,21 +415,43 @@ async def get_job(job_id: str) -> dict[str, Any]:
     return coordinator._serialize_job(job)
 
 
-@app.get("/api/jobs/{job_id}/results")
-async def get_job_results(job_id: str) -> dict[str, Any]:
+@app.get("/api/jobs/{job_id}/chunks", dependencies=[Depends(require_read_pin_if_enabled)])
+async def get_job_chunks(job_id: str) -> dict[str, Any]:
+    try:
+        chunks = coordinator.get_job_chunks(job_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"job_id": job_id, "chunks": chunks}
+
+
+@app.get("/api/jobs/{job_id}/results", dependencies=[Depends(require_read_pin_if_enabled)])
+async def get_job_results(
+    job_id: str,
+    offset: int = Query(default=0, ge=0),
+    limit: int | None = Query(default=None, ge=1, le=5000),
+) -> dict[str, Any]:
     if job_id not in coordinator.jobs:
         raise HTTPException(status_code=404, detail="Job not found")
     items_map = coordinator.job_items.get(job_id, {})
+    all_results = list(coordinator.job_results[job_id].values())
+    total_results = len(all_results)
+    sliced = all_results[offset : offset + limit] if limit is not None else all_results[offset:]
     results = []
-    for r in coordinator.job_results[job_id].values():
+    for r in sliced:
         d = r.model_dump(mode="json")
         src = items_map.get(r.item_id)
         d["text"] = src.text if src else ""
         results.append(d)
-    return {"job": coordinator._serialize_job(coordinator.jobs[job_id]), "results": results}
+    return {
+        "job": coordinator._serialize_job(coordinator.jobs[job_id]),
+        "total_results": total_results,
+        "offset": offset,
+        "limit": limit,
+        "results": results,
+    }
 
 
-@app.get("/api/jobs/{job_id}/export")
+@app.get("/api/jobs/{job_id}/export", dependencies=[Depends(require_read_pin_if_enabled)])
 async def export_job_results(
     job_id: str,
     format: str = Query(default="csv", pattern="^(csv|json)$"),
@@ -437,27 +535,34 @@ async def run_benchmark(
     if ready_count < 1:
         raise HTTPException(status_code=400, detail="At least 1 ready worker with a loaded model is required")
 
-    asyncio.create_task(
-        coordinator.run_benchmark(
-            name=req.name,
-            items=req.items,
-            min_chunk_size=req.min_chunk_size,
-            max_chunk_size=req.max_chunk_size,
-        )
+    coordinator.start_background_benchmark(
+        name=req.name,
+        items=req.items,
+        min_chunk_size=req.min_chunk_size,
+        max_chunk_size=req.max_chunk_size,
     )
     return {"ok": True, "started": True, "note": "Watch /ws/dashboard or GET /api/benchmarks for progress"}
 
 
-@app.get("/api/benchmarks")
+@app.get("/api/benchmarks", dependencies=[Depends(require_read_pin_if_enabled)])
 async def list_benchmarks() -> dict[str, Any]:
-    return {"benchmarks": [b.model_dump(mode="json") for b in coordinator.benchmarks.values()]}
+    return {"benchmarks": [b.model_dump(mode="json") for b in reversed(list(coordinator.benchmarks.values()))]}
+
+
+@app.get("/api/metrics/history", dependencies=[Depends(require_read_pin_if_enabled)])
+async def get_metrics_history(limit: int = Query(default=120, ge=1, le=300)) -> dict[str, Any]:
+    return {"samples": coordinator.get_telemetry_history(limit=limit)}
 
 
 # --- WebSockets: Worker, Dashboard, Streaming Ingest ---
 
 
 @app.websocket("/ws/worker")
-async def ws_worker(websocket: WebSocket) -> None:
+async def ws_worker(websocket: WebSocket, token: str | None = Query(default=None)) -> None:
+    expected_token = coordinator.worker_token
+    if expected_token and token is not None and not secrets.compare_digest(token, expected_token):
+        await websocket.close(code=1008, reason="Invalid worker token")
+        return
     await websocket.accept()
     worker_id: str | None = None
     try:
@@ -466,6 +571,11 @@ async def ws_worker(websocket: WebSocket) -> None:
             msg_type = msg.get("type")
 
             if msg_type == "register":
+                if expected_token:
+                    supplied_token = token or str(msg.get("token") or "")
+                    if not secrets.compare_digest(supplied_token, expected_token):
+                        await websocket.close(code=1008, reason="Invalid or missing worker token")
+                        return
                 info = await coordinator.register_worker(websocket, msg)
                 worker_id = info.worker_id
                 continue
@@ -495,7 +605,12 @@ async def ws_worker(websocket: WebSocket) -> None:
 
 
 @app.websocket("/ws/dashboard")
-async def ws_dashboard(websocket: WebSocket) -> None:
+async def ws_dashboard(websocket: WebSocket, pin: str | None = Query(default=None)) -> None:
+    if _protect_reads_enabled():
+        expected = coordinator.organizer_pin
+        if expected and not secrets.compare_digest(pin or "", expected):
+            await websocket.close(code=1008, reason="Invalid or missing organizer PIN")
+            return
     await websocket.accept()
     coordinator.dashboard_sockets.add(websocket)
     try:
@@ -522,17 +637,24 @@ async def ws_ingest(websocket: WebSocket, job_id: str, pin: str | None = Query(d
         while True:
             msg = await websocket.receive_json()
             if msg.get("type") == "close":
-                job_data = await coordinator.close_job_stream(job_id)
+                try:
+                    job_data = await coordinator.close_job_stream(job_id)
+                except (ValueError, KeyError) as exc:
+                    await websocket.send_json({"type": "error", "error": str(exc)})
+                    continue
                 await websocket.send_json({"type": "closed", "job": job_data})
                 break
 
             raw_items = msg.get("items")
             if raw_items is None and "text" in msg:
                 raw_items = [msg]
-            items = [WorkItemInput(**it) for it in (raw_items or [])]
-            if items:
-                job_data = await coordinator.append_job_items(job_id, items)
-                await websocket.send_json({"type": "ack", "added": len(items), "job": job_data})
+            try:
+                items = [WorkItemInput(**it) for it in (raw_items or [])]
+                if items:
+                    job_data = await coordinator.append_job_items(job_id, items)
+                    await websocket.send_json({"type": "ack", "added": len(items), "job": job_data})
+            except (ValidationError, ValueError, KeyError, TypeError) as exc:
+                await websocket.send_json({"type": "error", "error": str(exc)})
     except WebSocketDisconnect:
         pass
 
@@ -557,3 +679,21 @@ else:
             "<h1>Worker UI not built yet</h1><p>Run <code>npm run build</code> in <code>worker/</code>.</p>",
             status_code=503,
         )
+
+
+if FRONTEND_DIST_DIR.exists():
+    frontend_assets = FRONTEND_DIST_DIR / "assets"
+    if frontend_assets.exists():
+        app.mount("/app/assets", StaticFiles(directory=str(frontend_assets)), name="frontend-assets")
+
+    @app.get("/app", response_class=HTMLResponse)
+    @app.get("/app/{full_path:path}", response_class=Response)
+    async def serve_frontend_spa(full_path: str = "") -> Response:
+        if full_path:
+            candidate = (FRONTEND_DIST_DIR / full_path).resolve()
+            if candidate.is_relative_to(FRONTEND_DIST_DIR.resolve()) and candidate.is_file():
+                return FileResponse(candidate)
+        index_file = FRONTEND_DIST_DIR / "index.html"
+        if not index_file.is_file():
+            raise HTTPException(status_code=404, detail="Frontend bundle index.html missing")
+        return HTMLResponse(index_file.read_text(encoding="utf-8"))

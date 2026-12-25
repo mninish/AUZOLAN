@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -20,8 +21,9 @@ def sanitize_slug(raw: str) -> str:
 
 def resolve_model_dir(slug: str) -> Path:
     clean = sanitize_slug(slug)
+    base = MODELS_DIR.resolve()
     target = (MODELS_DIR / clean).resolve()
-    if not str(target).startswith(str(MODELS_DIR.resolve())):
+    if not target.is_relative_to(base):
         raise ValueError("Invalid model slug path")
     return target
 
@@ -115,7 +117,7 @@ async def mirror_hf_model(
         for idx, entry in enumerate(files_to_fetch, start=1):
             rel_path = entry["path"]
             dest = (target_dir / rel_path).resolve()
-            if not str(dest).startswith(str(target_dir.resolve())):
+            if not dest.is_relative_to(target_dir.resolve()):
                 continue
             dest.parent.mkdir(parents=True, exist_ok=True)
 
@@ -145,6 +147,7 @@ async def mirror_hf_model(
         "model_id": model_id,
         "file_count": total_files,
         "total_bytes": downloaded_bytes,
+        "files": [e["path"] for e in files_to_fetch],
     }
 
 
@@ -153,8 +156,16 @@ def save_uploaded_model_file(slug: str, rel_path: str, content: bytes) -> Path:
     target_dir.mkdir(parents=True, exist_ok=True)
     clean_rel = rel_path.replace("\\", "/").lstrip("/")
     dest = (target_dir / clean_rel).resolve()
-    if not str(dest).startswith(str(target_dir.resolve())):
+    if not dest.is_relative_to(target_dir.resolve()):
         raise ValueError("Invalid relative file path")
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(content)
     return dest
+
+
+def delete_local_model(slug: str) -> str:
+    target_dir = resolve_model_dir(slug)
+    if not target_dir.exists() or not target_dir.is_dir():
+        raise FileNotFoundError(f"Local model '{target_dir.name}' not found")
+    shutil.rmtree(target_dir)
+    return target_dir.name
